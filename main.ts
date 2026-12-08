@@ -88,6 +88,16 @@ function quoteSellExact(tokens: bigint, s: CurveState, pBps: bigint, cBps: bigin
   return { q, proceeds: q - pf - cf };
 }
 
+function quoteBuyTokensExact(spend: bigint, s: CurveState, pBps: bigint, cBps: bigint): bigint {
+  if (spend <= 0n || s.vq <= 0n || s.vt <= 0n || s.rt <= 0n) return 0n;
+  const pf = ceilDiv(spend * pBps, 10_000n);
+  const cf = ceilDiv(spend * cBps, 10_000n);
+  const netQ = spend > pf + cf ? spend - pf - cf : 0n;
+  if (netQ <= 0n) return 0n;
+  const t = (netQ * s.vt) / (s.vq + netQ);
+  return t <= s.rt ? t : s.rt;
+}
+
 /**
  * Binary-search maximum sellable token quantity so gross quote output stays within s.rq,
  * preventing max_order_size rejections after partial profit harvests.
@@ -130,18 +140,21 @@ const CFG = {
   maxBuyFills: 20,
   rqGate2: 1.05,
   maxPosEquityFrac: 0.35,
-  maxAddRq: 55.0,
+  maxAddRq: 66.0,
   totalExposureCapFrac: 0.72,
-  cashReserveFrac: 0.20,
+  cashReserveFrac: 0.02,
+  maxPendingBuysPerMint: 2,
+  pipeMinFills: 7,
+  pipeMinGain: 0.15,
   addMinNet5: 0.03,
   // High-equity compounding boost (activates only after >= 90% profit cushion is built)
   highEqThreshold: 19.0,
   highEqStage0Cap: 0.24,
   highEqStage1Cap: 0.40,
-  highEqMaxPosFrac: 0.58,
-  highEqMaxFills: 36,
-  highEqExpCap: 0.88,
-  highEqMaxAddRq: 60.0,
+  highEqMaxPosFrac: 0.62,
+  highEqMaxFills: 38,
+  highEqExpCap: 0.90,
+  highEqMaxAddRq: 72.0,
   // CPPI drawdown risk budget
   ddSoftStart: 0.09,
   ddSoftEnd: 0.18,
@@ -251,12 +264,8 @@ export function createStrategyBot(): Bot {
     return { rq: m.rq, e3, holders, top1, top3, ub30: ub30.size, net5, net10 };
   }
 
-  function safeMaxOrder(s: CurveState, mint: string, maxOrderBps: number): bigint {
-    const cumB = mintBuyCum.get(mint) ?? 0n;
-    const diff = (cumB * 165n) / 10_000n + 25_000n;
-    const rqEff = s.rq > diff ? s.rq - diff : 0n;
-    const rawMax = (rqEff * BigInt(maxOrderBps)) / 10_000n;
-    return (rawMax * 990n) / 1000n;
+  function safeMaxOrder(s: CurveState, maxOrderBps: number): bigint {
+    return (s.rq * BigInt(maxOrderBps)) / 10_000n;
   }
 
   function pruneMintHistory(m: MintTrack): void {
@@ -366,17 +375,26 @@ export function createStrategyBot(): Bot {
         }
       }
 
-      // 3. Track pending mint sides via PendingOrder.order
-      const pendingBuyMints = new Set<string>();
+      // 3. Track pending order counts & committed quote amounts via PendingOrder.order
+      const pendingBuyCnt = new Map<string, number>();
+      const pendingBuyLam = new Map<string, bigint>();
       const pendingSellMints = new Set<string>();
+      let totalPendingBuyLam = 0n;
       for (const p of state.pending.values()) {
-        if (p.order.side === 'buy') pendingBuyMints.add(p.order.mint);
-        else pendingSellMints.add(p.order.mint);
+        if (p.order.side === 'buy') {
+          const mt = p.order.mint;
+          const qLam = BigInt(p.order.quote_lamports);
+          pendingBuyCnt.set(mt, (pendingBuyCnt.get(mt) ?? 0) + 1);
+          pendingBuyLam.set(mt, (pendingBuyLam.get(mt) ?? 0n) + qLam);
+          totalPendingBuyLam += qLam;
+        } else {
+          pendingSellMints.add(p.order.mint);
+        }
       }
 
       // 4. Mark positions & compute CPPI envelope
       let equityLam = state.cash;
-      let totalOpenCostLam = 0n;
+      let totalOpenCostLam = totalPendingBuyLam;
       let openACount = 0;
       let openPaceCount = 0;
       const posMarks = new Map<string, PosMark>();
@@ -494,20 +512,23 @@ export function createStrategyBot(): Bot {
         return cashRoom < expRoom ? cashRoom : expRoom;
       };
 
-      // 6. Staged pyramiding on confirmed momentum
+      // 6. Pipelined pyramiding on confirmed momentum
       if (ddMult > 0) {
         for (const [mint, info] of sortedPosMarks) {
           if (orders.length >= caps.max_orders_per_batch) break;
-          if (soldThisBatch.has(mint) || pendingSellMints.has(mint) || pendingBuyMints.has(mint)) continue;
+          if (soldThisBatch.has(mint) || pendingSellMints.has(mint)) continue;
+          const pCnt = pendingBuyCnt.get(mint) ?? 0;
+          if (pCnt >= CFG.maxPendingBuysPerMint) continue;
           const m = mints.get(mint);
           if (!m || !m.rec || m.status === 'COMPLETED' || m.entryTier === 'PACE') continue;
           if (m.harvested1 || m.harvested2) continue;
-          if (m.buyFills >= activeMaxFills) continue;
+          if (m.buyFills + pCnt >= activeMaxFills) continue;
           if (m.rq > activeMaxAddRq) continue;
           if (batch.slot - m.lastBuySlot < 1) continue;
 
           const costSol = Number(info.costLamports) / 1e9;
           const pnlPct = (Number(info.val) / 1e9 - costSol) / Math.max(0.01, costSol);
+          if (pCnt >= 1 && (m.buyFills < CFG.pipeMinFills || pnlPct < CFG.pipeMinGain)) continue;
 
           const feat = computeFeatures(m, batch.slot);
           if (!feat || feat.e3 > CFG.maxE3 * 1.15 || feat.net5 < CFG.addMinNet5) continue;
@@ -522,17 +543,18 @@ export function createStrategyBot(): Bot {
             allowedFills = CFG.stage1Fills;
             sCap = activeStage1Cap;
           }
-          if (m.buyFills >= allowedFills) continue;
+          if (m.buyFills + pCnt >= allowedFills) continue;
 
+          const committedCost = info.costLamports + (pendingBuyLam.get(mint) ?? 0n);
           const maxPosLam = BigInt(Math.floor(eqSol * sCap * ddMult * 1e9));
-          if (info.costLamports >= maxPosLam) continue;
+          if (committedCost >= maxPosLam) continue;
 
-          const maxOrd = safeMaxOrder(info.s, mint, caps.max_order_bps_of_real_reserve);
-          const remain = maxPosLam - info.costLamports;
+          const maxOrd = safeMaxOrder(info.s, caps.max_order_bps_of_real_reserve);
+          const remain = maxPosLam - committedCost;
           let qAmt = maxOrd < remain ? maxOrd : remain;
           const avail = spendableCash();
           if (qAmt + txFee > avail) qAmt = avail > txFee + 5_000n ? avail - txFee - 5_000n : 0n;
-          if (qAmt >= 10_000_000n && qAmt >= maxOrd / 2n) {
+          if (qAmt >= 10_000_000n && qAmt >= maxOrd / 2n && quoteBuyTokensExact(qAmt, info.s, pBps, cBps) > 0n) {
             orders.push({ side: 'buy', mint, quote_lamports: qAmt, max_slippage_bps: 3500 });
             m.lastBuySlot = batch.slot;
             freeCash -= qAmt + txFee;
@@ -552,7 +574,7 @@ export function createStrategyBot(): Bot {
         for (const mint of touched) {
           const m = mints.get(mint);
           if (!m || !m.rec) continue;
-          if (state.positions.has(mint) || pendingBuyMints.has(mint) || soldThisBatch.has(mint)) continue;
+          if (state.positions.has(mint) || pendingBuyCnt.has(mint) || soldThisBatch.has(mint)) continue;
           if (m.status === 'OPEN' || m.status === 'COMPLETED' || m.status === 'CLOSED') continue;
           if (batch.slot < m.cooldownUntil) continue;
           if (m.rq > CFG.maxRqEntry) continue;
@@ -607,7 +629,7 @@ export function createStrategyBot(): Bot {
           if (c.tier !== 'PACE' && openACount >= CFG.maxConcurrentA) continue;
           const off = offsets.get(c.mint);
           const s = offsetReserves(c.m.rec!, off);
-          const maxOrd = safeMaxOrder(s, c.mint, caps.max_order_bps_of_real_reserve);
+          const maxOrd = safeMaxOrder(s, caps.max_order_bps_of_real_reserve);
           let qAmt =
             c.tier === 'PACE'
               ? BigInt(Math.floor(CFG.paceSizeSol * 1e9))
@@ -615,7 +637,7 @@ export function createStrategyBot(): Bot {
           if (maxOrd < qAmt) qAmt = maxOrd;
           const avail = spendableCash();
           if (qAmt + txFee > avail) qAmt = avail > txFee + 5_000n ? avail - txFee - 5_000n : 0n;
-          if (qAmt >= 10_000_000n) {
+          if (qAmt >= 10_000_000n && quoteBuyTokensExact(qAmt, s, pBps, cBps) > 0n) {
             orders.push({ side: 'buy', mint: c.mint, quote_lamports: qAmt, max_slippage_bps: 3500 });
             c.m.lastBuySlot = batch.slot;
             c.m.entryTier = c.tier;
